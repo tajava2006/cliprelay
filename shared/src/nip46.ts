@@ -11,12 +11,29 @@
  *   저장된 clientPrivkey + signerPubkey + signerRelays → fromBunker() (connect RPC 없이)
  */
 import { BunkerSigner, parseBunkerInput, createNostrConnectURI } from 'nostr-tools/nip46'
+import type { BunkerSignerParams } from 'nostr-tools/nip46'
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { bytesToHex, hexToBytes, normalizeURL } from 'nostr-tools/utils'
 import type { AbstractSimplePool } from 'nostr-tools/abstract-pool'
 import { NIP46_BOOTSTRAP_RELAYS } from './constants.ts'
 
 export { bytesToHex, hexToBytes, NIP46_BOOTSTRAP_RELAYS }
+
+/**
+ * 모든 BunkerSigner에 거는 설정 (nostr-tools 2.26에서 바뀐 기본값을 되돌린다).
+ *
+ * timeout: 라이브러리가 요청마다 30초 타임아웃을 건다. 우리는 단계마다 시한이
+ * 따로 있어서(연결 60초, 릴레이 전환 8초 뒤엔 늦은 응답 대기, RPC 20초) 끈다.
+ * 켜 두면 60초짜리 연결 승인이 30초에 끊기고, 30초 넘어 온 switch_relays 응답은
+ * 버려져서 벙커만 새 릴레이로 옮겨간다 (negotiateSessionRelays 참고).
+ *
+ * onauth: 없으면 벙커가 auth_url(벙커 쪽 화면에서 승인하라는 뜻)로 답하는 순간
+ * 요청이 실패한다. 콜백이 있으면 승인 뒤에 오는 진짜 응답을 계속 기다린다.
+ */
+const SIGNER_PARAMS: BunkerSignerParams = {
+  timeout: 0,
+  onauth: () => console.warn('[nip46] bunker wants approval on its side — waiting'),
+}
 
 // ─── 클라이언트 키페어 ────────────────────────────────────────
 
@@ -52,43 +69,36 @@ export async function connectFromURI(
   uri: string,
   signal: AbortSignal,
 ): Promise<BunkerSigner> {
-  return BunkerSigner.fromURI(clientSecretKey, uri, { skipSwitchRelays: true }, signal)
+  return BunkerSigner.fromURI(clientSecretKey, uri, { ...SIGNER_PARAMS, skipSwitchRelays: true }, signal)
 }
 
 // ─── bunker:// URL 방식 ───────────────────────────────────────
 
+/** 로그인 중 벙커의 답(사람이 승인을 눌러야 할 수도 있다)을 기다리는 시간 */
+const LOGIN_WAIT_MS = 60_000
+const NO_ANSWER = '벙커 응답 대기 시간이 초과됐습니다. 서명 앱이 켜져 있는지 확인해 주세요.'
+
 /**
  * 사용자가 붙여넣거나 QR로 스캔한 bunker:// URL로 연결.
  *
- * timeoutMs: nostr-tools connect()는 자체 타임아웃이 없어서 릴레이/벙커가
+ * timeoutMs: 라이브러리 타임아웃을 껐으므로(SIGNER_PARAMS) 릴레이/벙커가
  * 무응답이면 영원히 pending — UI가 '연결 중…'에 갇힌다. 여기서 잘라준다.
  */
 export async function connectFromBunkerURL(
   clientSecretKey: Uint8Array,
   bunkerUrl: string,
-  timeoutMs = 60_000,
+  timeoutMs = LOGIN_WAIT_MS,
 ): Promise<BunkerSigner> {
   const bp = await parseBunkerInput(bunkerUrl)
   if (!bp) throw new Error('유효하지 않은 bunker URL입니다.')
   if (bp.relays.length === 0) throw new Error('bunker URL에 릴레이가 없습니다.')
-  const signer = BunkerSigner.fromBunker(clientSecretKey, bp)
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const signer = BunkerSigner.fromBunker(clientSecretKey, bp, SIGNER_PARAMS)
   try {
-    await Promise.race([
-      signer.connect(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error('벙커 응답 대기 시간이 초과됐습니다. 서명 앱이 켜져 있는지 확인해 주세요.')),
-          timeoutMs,
-        )
-      }),
-    ])
+    await withDeadline(signer.connect(), timeoutMs, NO_ANSWER)
     return signer
   } catch (err) {
     void signer.close().catch(() => {})
     throw err
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -152,7 +162,7 @@ export async function negotiateSessionRelays(
   if (changed !== true) return { outcome: 'kept', relays: before }
 
   const after = [...signer.bp.relays]
-  // 순서만 다른 같은 목록에도 nostr-tools는 "바뀌었다"고 답한다. 옮길 게 없다.
+  // 표기만 다른 같은 목록(끝 슬래시 등)에도 nostr-tools는 "바뀌었다"고 답한다. 옮길 게 없다.
   if (sameRelaySet(before, after)) return { outcome: 'kept', relays: before }
   try {
     // get_public_key는 signer가 결과를 캐시한다. 캐시가 차 있으면 릴레이를
@@ -179,15 +189,15 @@ export async function settleSessionRelays(
 ): Promise<SettledSession> {
   const result = await negotiateSessionRelays(signer, onLateSwitch)
   if (result.outcome !== 'unverified') {
-    return { ...result, signer, userPubkey: await signer.getPublicKey() }
+    return { ...result, signer, userPubkey: await withDeadline(signer.getPublicKey(), LOGIN_WAIT_MS, NO_ANSWER) }
   }
   void signer.close().catch(() => {})
   const wide = BunkerSigner.fromBunker(clientSecretKey, {
     pubkey: signer.bp.pubkey,
     relays: result.relays,
     secret: null,
-  })
-  return { ...result, signer: wide, userPubkey: await wide.getPublicKey() }
+  }, SIGNER_PARAMS)
+  return { ...result, signer: wide, userPubkey: await withDeadline(wide.getPublicKey(), LOGIN_WAIT_MS, NO_ANSWER) }
 }
 
 function sameRelaySet(a: string[], b: string[]): boolean {
@@ -209,9 +219,9 @@ function unionRelays(a: string[], b: string[]): string[] {
   })
 }
 
-function withDeadline<T>(run: Promise<T>, ms: number): Promise<T> {
+function withDeadline<T>(run: Promise<T>, ms: number, message = 'timeout'): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('timeout')), ms)
+    const timer = setTimeout(() => reject(new Error(message)), ms)
     run.then(
       v => { clearTimeout(timer); resolve(v) },
       e => { clearTimeout(timer); reject(e) },
@@ -241,6 +251,6 @@ export function restoreSigner(
       relays: signerRelays,
       secret: null,
     },
-    pool ? { pool } : {},
+    pool ? { ...SIGNER_PARAMS, pool } : SIGNER_PARAMS,
   )
 }

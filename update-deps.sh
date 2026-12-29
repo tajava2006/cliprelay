@@ -27,5 +27,8 @@ echo "== Rust 컴파일 검증 =="
 (cd app/src-tauri && cargo check)
 
 echo ""
+echo "⚠️ 여기까지는 데스크탑만 검증한 것. Android는 따로 빌드해 볼 것 (cd app && pnpm tauri android build --apk --target aarch64)."
+echo "   Tauri가 올라가면 gen/android의 Gradle·AGP·Kotlin도 tauri-cli 템플릿 버전에 맞춰야 한다."
+echo "   네이티브 라이브러리(okhttp, androidx)는 build.gradle.kts에 손으로 적힌 버전이다."
 echo "⚠️ 릴리즈 전 로컬 .app 빌드로 며칠 관찰할 것 (연결 수명 버그는 즉시 안 드러남)."
 echo "   릴리즈 순서 함정: updater가 releases/latest를 보므로 desktop을 항상 마지막에 publish."

@@ -3,7 +3,7 @@
  *
  * BunkerSigner는 두 가지 사각지대가 있다:
  *
- * 1. sendRequest에 타임아웃이 없다 — 응답 이벤트가 안 오면 encrypt/decrypt/sign이
+ * 1. sendRequest에 타임아웃이 없다(shared의 SIGNER_PARAMS가 끈다) — 응답 이벤트가 안 오면 encrypt/decrypt/sign이
  *    영원히 pending. 발행은 "encrypting..."에서 멈추고, 수신 큐는 순차 처리라
  *    매달린 decrypt 하나가 뒤 이벤트 전부를 막는다 (실사고: 2026-08-05).
  * 2. 자기 전용 pool을 쓴다 — SyncEngine의 헬스체크/사다리가 공유 pool만 고치므로
@@ -70,6 +70,7 @@ class ResilientBunkerSigner implements UniversalSigner {
   private innerPool: SimplePool | null
   private rebuilding: Promise<void> | null = null
   private lastRebuildAt: number = 0
+  private closed = false
 
   constructor(inner: BunkerSigner, innerPool: SimplePool | null = null) {
     this.inner = inner
@@ -89,6 +90,7 @@ class ResilientBunkerSigner implements UniversalSigner {
   }
 
   close(): void {
+    this.closed = true
     void this.inner.close().catch(() => {})
     try { this.innerPool?.destroy() } catch { /* ignore */ }
     this.innerPool = null
@@ -170,18 +172,29 @@ class ResilientBunkerSigner implements UniversalSigner {
   }
 
   private async op<T>(what: string, fn: (s: BunkerSigner) => Promise<T>): Promise<T> {
+    const used = this.inner
     try {
-      return await withTimeout(fn(this.inner), what)
+      return await withTimeout(fn(used), what)
     } catch (err) {
+      // 로그아웃으로 닫힌 것 — 여기서 재생성하면 아직 안 지워진 auth로 signer가
+      // 되살아나 아무도 닫지 않는 소켓이 남는다
+      if (this.closed) throw err
       // 타임아웃(20초 무응답)만이 아니라 빠른 실패도 rebuild 대상이다.
       // 좀비 pool에선 publish가 4.4초 만에 AggregateError로 거절되는데, 이걸
       // 타임아웃이 아니라고 그대로 던지면 rebuild가 영영 발동하지 않는다
       // (2026-08-11 실사고). 진짜 bunker 거절(권한 등)이어도 rebuild 후 한 번 더
       // 시도하고 같은 에러를 받게 되므로 손해는 중복 요청 1회뿐이다.
-      const kind = err instanceof SignerTimeoutError ? 'timeout' : 'error'
-      console.warn(`[signer] ${what} failed (${kind}) — rebuilding bunker signer:`, err)
-      logConn(`signer ${what} failed (${kind}) — rebuilding`)
-      await this.rebuild()
+      //
+      // 단, 그 사이 다른 요청이나 kick이 이미 재생성했으면 다시 부수지 않고 새
+      // signer로 재시도만 한다. nostr-tools 2.26+의 close()는 대기 중인 요청을 전부
+      // 즉시 거절하므로, 겹친 요청들이 여기로 한꺼번에 떨어진다 — 저마다 재생성하면
+      // 서로의 재시도를 끊는다.
+      if (this.inner === used) {
+        const kind = err instanceof SignerTimeoutError ? 'timeout' : 'error'
+        console.warn(`[signer] ${what} failed (${kind}) — rebuilding bunker signer:`, err)
+        logConn(`signer ${what} failed (${kind}) — rebuilding`)
+        await this.rebuild()
+      }
       try {
         return await withTimeout(fn(this.inner), `${what} (retry)`)
       } catch (retryErr) {

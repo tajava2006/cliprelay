@@ -1,10 +1,13 @@
+#[cfg(not(target_os = "android"))]
 use serde::Serialize;
+#[cfg(not(target_os = "android"))]
+use tauri::command;
 use tauri::{
-    command,
     plugin::{Builder, TauriPlugin},
     Runtime,
 };
 
+#[cfg(not(target_os = "android"))]
 #[derive(Serialize)]
 struct GetSecretResponse {
     value: Option<String>,
@@ -13,6 +16,7 @@ struct GetSecretResponse {
 #[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "com.hoppe.cliprelay.keychain";
 
+#[cfg(not(target_os = "android"))]
 const SERVICE: &str = "com.hoppe.cliprelay";
 
 // ─── 데스크탑 구현 (keyring 크레이트) ────────────────────────────
@@ -50,30 +54,16 @@ fn delete_secret(key: String) -> Result<(), String> {
     }
 }
 
-// ─── Android: Kotlin 플러그인으로 위임 ──────────────────────────
-
-#[cfg(target_os = "android")]
-#[command]
-fn set_secret() -> Result<(), String> {
-    // Android에서는 Kotlin @Command로 직접 처리됨
-    Ok(())
-}
-
-#[cfg(target_os = "android")]
-#[command]
-fn get_secret() -> Result<GetSecretResponse, String> {
-    Ok(GetSecretResponse { value: None })
-}
-
-#[cfg(target_os = "android")]
-#[command]
-fn delete_secret() -> Result<(), String> {
-    Ok(())
-}
-
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
-    Builder::new("keychain")
-        .invoke_handler(tauri::generate_handler![set_secret, get_secret, delete_secret])
+    let builder = Builder::new("keychain");
+
+    // Android에서는 등록하면 안 된다. Rust 핸들러가 받은 명령은 Kotlin(@Command)으로
+    // 넘어가지 않아서, 빈 핸들러를 두면 저장이 성공한 척하고 아무것도 남지 않는다.
+    #[cfg(not(target_os = "android"))]
+    let builder =
+        builder.invoke_handler(tauri::generate_handler![set_secret, get_secret, delete_secret]);
+
+    builder
         .setup(|_app, _api| {
             #[cfg(target_os = "android")]
             _api.register_android_plugin(PLUGIN_IDENTIFIER, "KeychainPlugin")?;

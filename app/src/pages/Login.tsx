@@ -53,7 +53,7 @@ export function Login({ onLogin }: LoginProps) {
   const [amberAvailable, setAmberAvailable] = useState<boolean | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const clientKeyRef = useRef<Uint8Array | null>(null)
-  const scanCancelledRef = useRef(false)
+  const videoRef = useRef<HTMLVideoElement>(null)
 
   // Android: Amber 설치 여부 확인 (미설치 시 QR 모드 — 다른 기기 벙커로 스캔 로그인)
   useEffect(() => {
@@ -188,51 +188,47 @@ export function Login({ onLogin }: LoginProps) {
 
   // Android: 벙커 앱이 보여주는 bunker URL QR을 카메라로 스캔 → 바로 연결.
   // 비밀 토큰이 든 문자열을 메신저/메일로 옮기지 않기 위한 오프라인 전달 경로.
-  const startScan = useCallback(async () => {
-    scanCancelledRef.current = false
-    setPhase({ status: 'scanning' })
-    try {
-      const scanMod = await import('../platform/android/scan')
+  // 스캔은 'scanning' 화면이 떠 있는 동안만 돈다 — 취소·언마운트는 cleanup이 끊는다.
+  const scanning = phase.status === 'scanning'
+  useEffect(() => {
+    if (!scanning) return
+    const abort = new AbortController()
+    void (async () => {
+      const { scanQR, CameraPermissionError } = await import('../platform/android/scan')
+      let content: string
       try {
-        const content = (await scanMod.scanQR()).trim()
-        if (!content.toLowerCase().startsWith('bunker://')) {
-          setPhase({ status: 'error', message: t('login.scan.error.invalid') })
-          return
-        }
-        setBunkerInput(content)
-        await connectBunker(content)
+        content = (await scanQR(videoRef.current!, abort.signal)).trim()
       } catch (err) {
-        if (scanCancelledRef.current) {
-          setPhase({ status: 'idle' })
-        } else if (err instanceof scanMod.CameraPermissionError) {
-          setPhase({ status: 'error', message: t('login.scan.error.permission') })
-        } else {
-          setPhase({ status: 'error', message: err instanceof Error ? err.message : String(err) })
-        }
+        if (abort.signal.aborted) return
+        setPhase({
+          status: 'error',
+          message:
+            err instanceof CameraPermissionError ? t('login.scan.error.permission')
+            : err instanceof Error ? err.message
+            : String(err),
+        })
+        return
       }
-    } catch {
-      // 플러그인 모듈 로드 실패 (비-Android 등)
-      setPhase({ status: 'error', message: t('login.error.default') })
-    }
-  }, [connectBunker])
-
-  const cancelScanning = useCallback(async () => {
-    scanCancelledRef.current = true
-    const { cancelScan } = await import('../platform/android/scan')
-    await cancelScan()
-  }, [])
+      if (abort.signal.aborted) return
+      if (!content.toLowerCase().startsWith('bunker://')) {
+        setPhase({ status: 'error', message: t('login.scan.error.invalid') })
+        return
+      }
+      setBunkerInput(content)
+      await connectBunker(content)
+    })()
+    return () => abort.abort()
+  }, [scanning, connectBunker])
 
   // ─── 렌더 ──────────────────────────────────────────────────
 
-  // 카메라 스캔 중: 카메라 프리뷰가 WebView 뒤에 깔리므로 페이지 전체를
-  // 투명하게 두고 뷰파인더 프레임 + 취소 버튼만 그린다 (배경 투명화는 scan.ts).
-  if (phase.status === 'scanning') {
+  if (scanning) {
     return (
       <div style={s.scanRoot}>
-        <div style={s.scanFrame} />
+        <video ref={videoRef} style={s.scanFrame} muted playsInline />
         <div style={s.scanBottom}>
           <p style={s.scanHint}>{t('login.bunker.scan_hint')}</p>
-          <button style={s.button} onClick={() => void cancelScanning()}>
+          <button style={s.scanCancel} onClick={() => setPhase({ status: 'idle' })}>
             {t('login.scan.cancel')}
           </button>
         </div>
@@ -313,7 +309,7 @@ export function Login({ onLogin }: LoginProps) {
             {isAndroid() && (
               <button
                 style={s.scanButton}
-                onClick={() => void startScan()}
+                onClick={() => setPhase({ status: 'scanning' })}
                 disabled={phase.status === 'connecting'}
               >
                 {t('login.bunker.scan')}
@@ -454,15 +450,15 @@ const s = {
     display: 'flex',
     justifyContent: 'center',
     alignItems: 'center',
-    background: 'transparent',
+    background: '#111',
   },
+  // 정사각형 + cover — scan.ts가 읽는 영역(프레임 가운데 정사각형)과 같아야 한다
   scanFrame: {
-    width: '64vmin',
+    width: '80vmin',
     aspectRatio: '1',
+    objectFit: 'cover' as const,
     border: '2px solid rgba(255,255,255,0.9)',
     borderRadius: 16,
-    // 프레임 밖 전체를 어둡게 — 카메라 프리뷰는 뒤에서 그대로 비침
-    boxShadow: '0 0 0 200vmax rgba(0,0,0,0.4)',
   },
   scanBottom: {
     position: 'fixed' as const,
@@ -474,11 +470,20 @@ const s = {
     alignItems: 'center',
     gap: 12,
   },
+  scanCancel: {
+    padding: '10px 28px',
+    fontSize: 14,
+    fontWeight: 600,
+    background: '#fff',
+    color: '#111',
+    border: 'none',
+    borderRadius: 8,
+    cursor: 'pointer',
+  },
   scanHint: {
     fontSize: 14,
     color: '#fff',
     margin: 0,
-    textShadow: '0 1px 3px rgba(0,0,0,0.8)',
     padding: '0 24px',
     textAlign: 'center' as const,
   },

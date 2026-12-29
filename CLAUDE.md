@@ -9,8 +9,8 @@ Ctrl+C / Cmd+C 하는 것만으로 다른 기기에서 Ctrl+V / Cmd+V 가 되어
 모든 기기간 통신은 **Nostr 릴레이**를 통하고, 콘텐츠는 **NIP-44**로 자기 자신에게 암호화한다.
 인증은 **NIP-46 (bunker, QR코드 방식)** 을 사용한다. Android에서는 **Amber Intent** 우선이지만
 QR(nostrconnect) 로그인도 항상 노출 — 다른 폰의 Amber로 스캔하면 그 폰 계정으로 로그인 가능
-(nsec 단일 보관 원칙). bunker URL은 붙여넣기 외에 **카메라 QR 스캔**(barcode-scanner 플러그인,
-Android 전용)으로도 입력 가능.
+(nsec 단일 보관 원칙). bunker URL은 붙여넣기 외에 **카메라 QR 스캔**(WebView 카메라 + `qr`
+디코더, Android 전용)으로도 입력 가능. ML Kit 등 Google Play 서비스 의존은 넣지 않는다.
 파일(텍스트 외) 전송은 **Blossom (BUD-02)** 서버를 통한다.
 
 **Phase 1**: 데스크탑 (Mac / Windows / Linux) — GUI 앱 + 시스템 트레이 (완료)
